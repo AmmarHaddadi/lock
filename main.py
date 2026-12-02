@@ -183,11 +183,10 @@ def run_trap(
     keep_awake: bool = True,
     minutes: float | None = None,
     webhook_url: str | None = None,
+    key_presses: int = 1,
+    detect_mouse: bool = False,
 ) -> None:
-    """Displays a fullscreen black window that locks the screen upon detecting
-
-    any mouse or keyboard input, or automatically when the timer expires.
-    """
+    """Show a fullscreen trap that locks on configured input, a timer, or a remote signal."""
     import tkinter as tk
     from pynput import keyboard, mouse
 
@@ -196,7 +195,7 @@ def run_trap(
     username = os.environ.get("USER", "unknown")
 
     print("Initializing black trap screen...")
-    print(f"Arming delay: {arm_delay:.1f}s (hands off mouse & keyboard)")
+    print(f"Arming delay: {arm_delay:.1f}s")
     print(
         f"Timer: {f'{minutes:.1f} minutes auto-lock' if minutes is not None else 'Indefinite (until input or remote lock)'}"
     )
@@ -232,14 +231,16 @@ def run_trap(
     root.attributes("-fullscreen", True)
     root.attributes("-topmost", True)
 
-    mouse_ctrl = mouse.Controller()
+    mouse_ctrl = mouse.Controller() if detect_mouse or keep_awake else None
 
     end_time = start_time + (minutes * 60) if minutes is not None else None
 
     armed = False
     triggered = False
     is_jiggling = False
-    last_mouse_pos = mouse_ctrl.position
+    last_mouse_pos = (0, 0)
+    held_keys = set()
+    press_count = 0
 
     def on_trigger(reason: str):
         nonlocal triggered
@@ -249,11 +250,11 @@ def run_trap(
         print(f"\n[TRAP TRIGGERED] {reason}")
 
         # Stop input listeners immediately to prevent further triggers
-        try:
-            m_listener.stop()
-            k_listener.stop()
-        except Exception:
-            pass
+        for listener in listeners:
+            try:
+                listener.stop()
+            except Exception:
+                pass
 
         def execute_lock_and_close():
             # 1. Lock screen FIRST while the black window covers the display
@@ -285,33 +286,12 @@ def run_trap(
 
     def arm_trap():
         nonlocal armed, last_mouse_pos
-        last_mouse_pos = mouse_ctrl.position
+        if detect_mouse and mouse_ctrl is not None:
+            last_mouse_pos = mouse_ctrl.position
         armed = True
-        print(">>> [TRAP ARMED] Any mouse or keyboard activity will immediately lock the screen.")
-
-    # Tkinter event bindings
-    def on_tk_key(event):
-        if armed:
-            on_trigger(f"Key press detected ({event.keysym})")
-
-    def on_tk_motion(event):
-        nonlocal last_mouse_pos
-        if not armed or is_jiggling:
-            last_mouse_pos = (event.x, event.y)
-            return
-        dx = abs(event.x - last_mouse_pos[0])
-        dy = abs(event.y - last_mouse_pos[1])
-        if dx > 3 or dy > 3:
-            on_trigger(f"Mouse movement detected ({dx}, {dy}px)")
-
-    def on_tk_button(event):
-        if armed:
-            on_trigger(f"Mouse button click detected ({event.num})")
-
-    root.bind("<Key>", on_tk_key)
-    root.bind("<Motion>", on_tk_motion)
-    root.bind("<Button>", on_tk_button)
-    root.bind("<MouseWheel>", lambda e: on_trigger("Mouse scroll detected") if armed else None)
+        keyboard_trigger = "1 key press" if key_presses == 1 else f"{key_presses} key presses"
+        mouse_trigger = " or mouse activity" if detect_mouse else ""
+        print(f">>> [TRAP ARMED] Screen will lock after {keyboard_trigger}{mouse_trigger}.")
 
     # Global OS-level listeners via pynput to catch events even if window loses focus
     def pynput_on_move(x, y):
@@ -333,22 +313,36 @@ def run_trap(
             on_trigger("Global mouse scroll detected")
 
     def pynput_on_press(key):
+        nonlocal press_count
+        if key in held_keys:
+            return
+        held_keys.add(key)
         if armed:
-            on_trigger(f"Global key press detected ({key})")
+            press_count += 1
+            if press_count == key_presses:
+                on_trigger(f"Keyboard press threshold reached ({press_count}, last key: {key})")
 
-    m_listener = mouse.Listener(
-        on_move=pynput_on_move,
-        on_click=pynput_on_click,
-        on_scroll=pynput_on_scroll,
-    )
-    k_listener = keyboard.Listener(on_press=pynput_on_press)
-    m_listener.start()
-    k_listener.start()
+    def pynput_on_release(key):
+        held_keys.discard(key)
+
+    listeners = [
+        keyboard.Listener(on_press=pynput_on_press, on_release=pynput_on_release)
+    ]
+    if detect_mouse:
+        listeners.append(
+            mouse.Listener(
+                on_move=pynput_on_move,
+                on_click=pynput_on_click,
+                on_scroll=pynput_on_scroll,
+            )
+        )
+    for listener in listeners:
+        listener.start()
 
     # Periodic keep-awake jiggle (moves by 1px and back without triggering the trap)
     def do_keep_awake():
         nonlocal is_jiggling, last_mouse_pos
-        if not triggered and armed and keep_awake:
+        if not triggered and armed and mouse_ctrl is not None:
             is_jiggling = True
             try:
                 x, y = mouse_ctrl.position
@@ -400,8 +394,8 @@ def run_trap(
     try:
         root.mainloop()
     finally:
-        m_listener.stop()
-        k_listener.stop()
+        for listener in listeners:
+            listener.stop()
 
 
 def run_jiggler(
@@ -522,7 +516,9 @@ def main() -> None:
         description="Mouse jiggler, fullscreen trap window, and instant screen lock without root.",
         epilog="""examples:
   uv run python main.py -b -m 120           # Black trap screen for 120m, then auto-lock (or locks earlier on input)
-  uv run python main.py --trap              # Black trap screen indefinitely until any input
+  uv run python main.py --trap              # Black trap screen until the first key press
+  uv run python main.py -b -k 3             # Lock on the third key press
+  uv run python main.py -b --mouse          # Also lock on mouse movement, clicks, or scrolling
   uv run python main.py --test              # Test lock with a 3-second countdown
   uv run python main.py --lock              # Lock the screen immediately (0s delay)
   uv run python main.py -m 60               # Mouse jiggler only for 60 mins, then lock
@@ -536,7 +532,20 @@ def main() -> None:
         "--blank",
         dest="trap",
         action="store_true",
-        help="Show fullscreen black window that locks immediately on any mouse or keyboard input (can be combined with -m)",
+        help="Show a fullscreen black window that locks on keyboard input (can be combined with -m)",
+    )
+    parser.add_argument(
+        "-k",
+        "--key-presses",
+        type=int,
+        default=1,
+        metavar="COUNT",
+        help="Number of key presses after arming before trap mode locks (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--mouse",
+        action="store_true",
+        help="Also lock on mouse movement, clicks, or scrolling in trap mode",
     )
     parser.add_argument(
         "-t",
@@ -584,6 +593,8 @@ def main() -> None:
         sys.exit(0)
 
     args = parser.parse_args()
+    if args.key_presses < 1:
+        parser.error("-k/--key-presses must be at least 1")
     webhook_url = get_webhook_url(args.webhook)
 
     if args.trap:
@@ -592,6 +603,8 @@ def main() -> None:
             keep_awake=not args.no_jiggle,
             minutes=args.minutes,
             webhook_url=webhook_url,
+            key_presses=args.key_presses,
+            detect_mouse=args.mouse,
         )
         return
 
